@@ -164,7 +164,7 @@ const today=()=>{const d=new Date();return d.getFullYear()+'-'+String(d.getMonth
 const fd=s=>s?s.split('-').reverse().join('/'):'-';
 const days=s=>Math.max(0,Math.floor((Date.now()-new Date(s+'T00:00:00'))/864e5));
 const mkKey=(n,m)=>{const d=String(m||'').replace(/\D/g,'').slice(-10);return d.length===10?d:'n:'+String(n).trim().toLowerCase()};
-function save(){localStorage.setItem('dhass_ledger_entries',JSON.stringify(E));localStorage.setItem('dhass_ledger_meta',JSON.stringify(M));schedPush()}
+function save(){localStorage.setItem('dhass_ledger_entries',JSON.stringify(E));localStorage.setItem('dhass_ledger_meta',JSON.stringify(M));localStorage.setItem(DK,String(Date.now()));schedPush()}
 let customers=[],LASTL=[];
 function showToast(m){toast(m)}
 function toast(t,ms){const e=$('toast');e.textContent=t;e.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>e.style.display='none',ms||2500)}
@@ -678,7 +678,7 @@ function printFullList(){
 
 // ---- Export / Import ----
 function dl_(name,type,text){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click()}
-function exportJSON(){dl_('customer_ledger_'+today()+'.json','application/json',JSON.stringify({v:2,entries:E,meta:M}))}
+function exportJSON(){localStorage.setItem('dhass_ledger_exported',today());dl_('customer_ledger_'+today()+'.json','application/json',JSON.stringify({v:2,entries:E,meta:M}))}
 function exportCSV(){
   const q=s=>'"'+String(s==null?'':s).replace(/"/g,'""')+'"';
   const rows=[['வாடிக்கையாளர்','வாட்ஸ்அப்','தேதி','விவரம்','வகை','தொகை']].concat(E.slice().sort((a,b)=>a.date<b.date?-1:1).map(e=>[e.name,e.mobile,e.date,e.desc,e.t==='c'?'பாக்கி':'பெற்றது',e.amt]));
@@ -717,41 +717,65 @@ let gasUrl=localStorage.getItem(GAS_URL_KEY)||DEFAULT_GAS_URL,pt=null;
 const CK='dhass_ledger_c',NK='dhass_ledger_n',MK='__syncMeta_dhass_ledger',CS=30000;
 function setSyncStatus(t){const e=document.getElementById('syncStatus');if(e)e.textContent=t}
 function post(key,value,t){return fetch(gasUrl,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({key:key,value:value,updatedAt:t})})}
-function schedPush(){if(!gasUrl)return;clearTimeout(pt);pt=setTimeout(push,900)}
-async function push(){
-  if(!gasUrl)return;
+const DK='dhass_ledger_dirty',SK='dhass_ledger_snap',BK='dhass_ledger_exported';
+function schedPush(){if(!gasUrl)return;clearTimeout(pt);pt=setTimeout(sync,900)}
+const okStatus=()=>setSyncStatus('✅ சின்க் ஆனது ('+new Date().toLocaleTimeString('ta-IN')+')');
+async function readCloud(){
+  const r=await (await fetch(gasUrl+'?action=getAll',{cache:'no-store'})).json(),n=r[NK];
+  if(r.error)throw new Error(r.error);
+  if(!n||!n.updatedAt)return {r,t:0};
+  let s='';
+  for(let i=0;i<parseInt(n.value,10);i++){const c=r[CK+i];if(!c||c.updatedAt!==n.updatedAt)throw new Error('incomplete');s+=String(c.value).slice(1)}
+  return {r,t:n.updatedAt,data:JSON.parse(s)};
+}
+async function upload(){
   const s=JSON.stringify({entries:E,meta:M}),parts=[],t=Date.now();
   for(let i=0;i<s.length;i+=CS)parts.push(s.slice(i,i+CS));
-  try{
-    setSyncStatus('🔄 சின்க் செய்யப்படுகிறது...');
-    for(let i=0;i<parts.length;i++)await post(CK+i,'L'+parts[i],t);
-    await post(NK,String(parts.length),t);
-    localStorage.setItem(MK,String(t));
-    setSyncStatus('✅ சின்க் ஆனது ('+new Date().toLocaleTimeString('ta-IN')+')');
-  }catch(e){setSyncStatus('⚠️ சின்க் பிழை - இணையம் சரிபார்க்கவும்');console.error(e)}
+  const send=async(k,v)=>{const j=await (await post(k,v,t)).json();if(!j.success)throw new Error(j.error||'save failed')};
+  for(let i=0;i<parts.length;i++)await send(CK+i,'L'+parts[i]);
+  await send(NK,String(parts.length));
+  localStorage.setItem(MK,String(t));
 }
-async function pull(){
-  if(!gasUrl)return;
-  try{
-    const r=await (await fetch(gasUrl+'?action=getAll')).json(),n=r[NK];
-    if(!n||!n.updatedAt){
-      if(!E.length&&r[OLD_KEY]&&r[OLD_KEY].value){convertOld(JSON.parse(r[OLD_KEY].value));push();toast('✅ பழைய பாக்கிப் பதிவுகள் மாற்றப்பட்டன')}
-      else if(E.length)push();
-      setSyncStatus('✅ சின்க் ஆனது ('+new Date().toLocaleTimeString('ta-IN')+')');return;
+function takeCloud(c){
+  const mk=parseInt(localStorage.getItem(MK)||'0',10);
+  if(c.t<=mk)return;
+  let list=c.data.entries||[],meta=c.data.meta||{};
+  if(E.length){
+    localStorage.setItem(SK,JSON.stringify({at:Date.now(),entries:E,meta:M})); // மாற்றும் முன் ஒரு copy
+    // அனுப்பாத மாற்றம் / முதல் சின்க் என்றால் இரண்டையும் சேர்
+    if(!mk||localStorage.getItem(DK)){
+      const m=new Map(list.map(e=>[e.id,e]));E.forEach(e=>m.set(e.id,e));
+      list=[...m.values()];meta=Object.assign({},meta,M);
+      localStorage.setItem(DK,String(Date.now()));
     }
-    if(n.updatedAt<=parseInt(localStorage.getItem(MK)||'0',10)){setSyncStatus('✅ சின்க் ஆனது ('+new Date().toLocaleTimeString('ta-IN')+')');return}
-    let s='';
-    for(let i=0;i<parseInt(n.value,10);i++){const c=r[CK+i];if(!c||c.updatedAt!==n.updatedAt)return;s+=String(c.value).slice(1)}
-    const j=JSON.parse(s);E=j.entries||[];M=j.meta||{};
-    localStorage.setItem('dhass_ledger_entries',JSON.stringify(E));localStorage.setItem('dhass_ledger_meta',JSON.stringify(M));
-    localStorage.setItem(MK,String(n.updatedAt));render();
-    setSyncStatus('✅ சின்க் ஆனது ('+new Date().toLocaleTimeString('ta-IN')+')');
-  }catch(e){setSyncStatus('⚠️ சின்க் பிழை - இணையம் சரிபார்க்கவும்');console.error('pull',e)}
+  }
+  E=list;M=meta;
+  localStorage.setItem('dhass_ledger_entries',JSON.stringify(E));localStorage.setItem('dhass_ledger_meta',JSON.stringify(M));
+  localStorage.setItem(MK,String(c.t));render();
 }
+let busy=false;
+async function sync(){
+  if(!gasUrl)return;
+  if(busy){schedPush();return}
+  busy=true;
+  try{
+    const c=await readCloud();
+    if(c.t)takeCloud(c);
+    else if(!E.length&&c.r[OLD_KEY]&&c.r[OLD_KEY].value){convertOld(JSON.parse(c.r[OLD_KEY].value));toast('✅ பழைய பாக்கிப் பதிவுகள் மாற்றப்பட்டன')}
+    const d=localStorage.getItem(DK);
+    if(d||(!c.t&&E.length)){
+      await upload();
+      if(localStorage.getItem(DK)===d)localStorage.removeItem(DK); else schedPush();
+    }
+    okStatus();
+  }catch(e){setSyncStatus('⚠️ சின்க் ஆகவில்லை! இணையம் சரிபார்க்கவும்');console.error('sync',e)}
+  finally{busy=false}
+}
+const push=sync,pull=sync;
 function promptGasUrl(){
   const v=prompt('Google Apps Script Web App URL-ஐ ஒட்டவும்:',gasUrl||'');if(v===null)return;
   gasUrl=v.trim();localStorage.setItem(GAS_URL_KEY,gasUrl);
-  if(gasUrl){setSyncStatus('⏳ முதல் சின்க்...');pull().then(()=>push())}else setSyncStatus('☁️ Sync அமைக்கப்படவில்லை');
+  if(gasUrl){setSyncStatus('⏳ முதல் சின்க்...');sync()}else setSyncStatus('☁️ Sync அமைக்கப்படவில்லை');
 }
 function manualSync(){if(!gasUrl){promptGasUrl();return}pull()}
 
@@ -767,6 +791,7 @@ loadCustomQr();
 $('aDate').value=today();$('pDate').value=today();addRow();render();
 if(gasUrl)setSyncStatus('☁️ Sync தயார்');
 pull();setInterval(pull,20000);
+if(E.length&&localStorage.getItem(BK)!==today())setTimeout(()=>toast('💾 இன்று Backup எடுக்கவில்லை — எக்ஸ்போர்ட் (JSON) அழுத்துங்கள்',6000),1500);
 </script>
 </body>
 </html>
